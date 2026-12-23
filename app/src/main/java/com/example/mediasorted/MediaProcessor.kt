@@ -8,7 +8,7 @@ object MediaProcessor {
 
     private const val TAG = "MediaProcessor"
 
-    fun processEvent(
+    suspend fun processEvent(
         event: MediaEventEntity,
         context: Context
     ): Boolean {
@@ -21,6 +21,16 @@ object MediaProcessor {
 
             val sourceApp = SourceApp.valueOf(event.sourceApp)
             val mediaType = MediaType.valueOf(event.mediaType)
+
+            val destinationFolderName = event.chatId
+                ?.takeIf { it.isNotBlank() }
+                ?.let { chatId ->
+                    MediaDatabase.getDatabase(context)
+                        .chatDao()
+                        .getChatById(chatId)
+                        ?.displayName
+                }
+                ?: event.groupName
 
             // Step 2: Resolve the original folder.
             val folderPath = FolderResolver.getFolderPath(
@@ -44,7 +54,7 @@ object MediaProcessor {
             val success = FileManager.copyDocument(
                 context,
                 mediaFile,
-                event.groupName
+                destinationFolderName
             )
 
             if (success) {

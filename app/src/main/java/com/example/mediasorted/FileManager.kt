@@ -10,17 +10,24 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import androidx.documentfile.provider.DocumentFile
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 object FileManager {
 
+    private val safCopyMutex = Mutex()
 
-    fun copyDocument(
+
+    suspend fun copyDocument(
         context: Context,
         sourceFile: DocumentFile,
         groupName: String
     ): Boolean {
 
-        return try {
+        return safCopyMutex.withLock {
+            var destinationFile: DocumentFile? = null
+            var copyFinished = false
+            try {
 
             // Retrieve the SAF root URI
             val preferences = context.getSharedPreferences(
@@ -68,10 +75,11 @@ object FileManager {
             )
 
             // Create destination file
-            val destinationFile = groupFolder.createFile(
+            val createdDestination = groupFolder.createFile(
                 sourceFile.type ?: "application/octet-stream",
                 destinationName
             ) ?: throw Exception("Unable to create destination file")
+            destinationFile = createdDestination
 
             // Copy file using ContentResolver
             val inputStream = context.contentResolver
@@ -79,7 +87,7 @@ object FileManager {
                 ?: throw Exception("Unable to open source file")
 
             val outputStream = context.contentResolver
-                .openOutputStream(destinationFile.uri, "w")
+                .openOutputStream(createdDestination.uri, "w")
                 ?: throw Exception("Unable to open destination file")
 
             inputStream.use { input ->
@@ -87,23 +95,37 @@ object FileManager {
                     input.copyTo(output)
                 }
             }
+            copyFinished = true
 
             Log.e(
                 "HANEESH_TEST",
-                "SAF COPY SUCCESS -> ${destinationFile.uri}"
+                "SAF COPY SUCCESS -> ${createdDestination.uri}"
             )
 
-            true
+                true
 
-        } catch (e: Exception) {
+            } catch (e: Exception) {
 
-            Log.e(
-                "HANEESH_TEST",
-                "SAF COPY FAILED -> ${e.message}",
-                e
-            )
+                if (!copyFinished) {
+                    try {
+                        destinationFile?.delete()
+                    } catch (cleanupError: Exception) {
+                        Log.e(
+                            "HANEESH_TEST",
+                            "FAILED TO DELETE INCOMPLETE DESTINATION -> ${cleanupError.message}",
+                            cleanupError
+                        )
+                    }
+                }
 
-            false
+                Log.e(
+                    "HANEESH_TEST",
+                    "SAF COPY FAILED -> ${e.message}",
+                    e
+                )
+
+                false
+            }
         }
     }
 
@@ -115,12 +137,28 @@ object FileManager {
 
         val existingFolder = parent.findFile(folderName)
 
-        if (existingFolder != null && existingFolder.isDirectory) {
-            return existingFolder
+        if (existingFolder != null) {
+            if (existingFolder.isDirectory) return existingFolder
+            throw Exception("Cannot create folder '$folderName': a non-directory entry already exists")
         }
 
-        return parent.createDirectory(folderName)
-            ?: throw Exception("Unable to create folder: $folderName")
+        val creationFailure = try {
+            parent.createDirectory(folderName)
+            null
+        } catch (e: Exception) {
+            e
+        }
+
+        val createdOrConcurrentFolder = parent.findFile(folderName)
+        if (createdOrConcurrentFolder != null) {
+            if (createdOrConcurrentFolder.isDirectory) return createdOrConcurrentFolder
+            throw Exception("Cannot create folder '$folderName': a non-directory entry already exists")
+        }
+
+        if (creationFailure != null) {
+            throw Exception("Unable to create folder: $folderName", creationFailure)
+        }
+        throw Exception("Unable to create folder: $folderName")
     }
 
 

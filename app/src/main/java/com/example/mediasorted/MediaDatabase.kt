@@ -12,7 +12,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         MediaEventEntity::class,
         ChatEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class MediaDatabase : RoomDatabase() {
@@ -76,6 +76,15 @@ abstract class MediaDatabase : RoomDatabase() {
             }
         }
 
+        // Migration from database version 3 to version 4
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE media_events ADD COLUMN chatId TEXT"
+                )
+            }
+        }
+
         fun getDatabase(context: Context): MediaDatabase {
 
             return INSTANCE ?: synchronized(this) {
@@ -87,7 +96,8 @@ abstract class MediaDatabase : RoomDatabase() {
                 )
                     .addMigrations(
                         MIGRATION_1_2,
-                        MIGRATION_2_3
+                        MIGRATION_2_3,
+                        MIGRATION_3_4
                     )
                     .build()
 

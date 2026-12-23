@@ -297,6 +297,7 @@ class NotificationService : NotificationListenerService() {
             groupName = groupName,
             mediaType = mediaType,
             notificationText = messageText,
+            chatId = shortcutId?.takeIf { it.isNotBlank() },
             fileName = documentFileName,
             timestamp = messageTimestamp
         )

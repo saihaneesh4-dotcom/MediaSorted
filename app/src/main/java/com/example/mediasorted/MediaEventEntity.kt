@@ -26,6 +26,8 @@ data class MediaEventEntity(
 
     val notificationText: String,
 
+    val chatId: String? = null,
+
     val fileName: String? = null,
 
     val timestamp: Long,
