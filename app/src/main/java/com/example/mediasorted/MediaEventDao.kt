@@ -27,6 +27,19 @@ interface MediaEventDao {
     )
     suspend fun getPendingEvents(): List<MediaEventEntity>
 
+    @Query(
+        """
+        SELECT * FROM media_events
+        WHERE sourceApp = 'WHATSAPP'
+        AND mediaType = 'DOCUMENT'
+        AND status = 'PENDING'
+        AND fileName IS NOT NULL
+        AND TRIM(fileName) != ''
+        ORDER BY timestamp ASC
+        """
+    )
+    suspend fun getPendingDocumentEvents(): List<MediaEventEntity>
+
     // Find pending document events using the exact filename.
     @Query(
         """

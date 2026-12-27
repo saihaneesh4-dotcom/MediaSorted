@@ -6,6 +6,7 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -19,6 +20,7 @@ class NotificationService : NotificationListenerService() {
         CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private lateinit var eventRepository: EventRepository
+    @Volatile
     private var documentObserver: WhatsAppDocumentObserver? = null
 
     private lateinit var chatRepository: ChatRepository
@@ -27,6 +29,7 @@ class NotificationService : NotificationListenerService() {
 
         if (documentObserver != null) {
             Log.e("HANEESH_TEST", "DOCUMENT OBSERVER ALREADY RUNNING")
+            documentObserver?.reconcilePendingFilesOnStartup()
             return
         }
 
@@ -39,6 +42,7 @@ class NotificationService : NotificationListenerService() {
         observer.startWatching()
 
         documentObserver = observer
+        observer.reconcilePendingFilesOnStartup()
 
         Log.e("HANEESH_TEST", "DOCUMENT OBSERVER STARTED")
     }
@@ -319,6 +323,18 @@ class NotificationService : NotificationListenerService() {
                 }
                 val insertedId = eventRepository.insertEvent(databaseEvent)
 
+                if (mediaType == "DOCUMENT") {
+                    documentFileName
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { fileName ->
+                            documentObserver?.requestReconciliation(
+                                fileName = fileName,
+                                waitForEvent = false,
+                                waitForSourceFile = true
+                            )
+                        }
+                }
+
                 if (insertedId == -1L) {
                     Log.e(
                         "HANEESH_TEST",
@@ -331,6 +347,8 @@ class NotificationService : NotificationListenerService() {
                     )
                 }
 
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e("HANEESH_TEST", "ROOM SAVE FAILED", e)
             }
@@ -359,30 +377,6 @@ class NotificationService : NotificationListenerService() {
         }
     }
 
-    private fun extractDocumentFileName(messageText: String): String? {
-
-        // Remove WhatsApp's page count, such as "(32 pages)".
-        val withoutPageCount = messageText.replace(
-            Regex("""\s+\(\d+\s+pages?\)\s*$""", RegexOption.IGNORE_CASE),
-            ""
-        ).trim()
-
-        // Remove the document icon shown in WhatsApp notifications.
-        val cleanedText = withoutPageCount
-            .removePrefix("📄")
-            .trim()
-
-        // Supported document extensions.
-        val fileNameRegex = Regex(
-            """(.+\.(?:pdf|docx?|pptx?|xlsx?|txt|rtf|odt|ods|odp|csv|zip))$""",
-            RegexOption.IGNORE_CASE
-        )
-
-        return fileNameRegex.find(cleanedText)
-            ?.groupValues
-            ?.get(1)
-            ?.trim()
-    }
     private fun sha256(value: String): String {
         val bytes = MessageDigest
             .getInstance("SHA-256")
@@ -401,4 +395,67 @@ class NotificationService : NotificationListenerService() {
 
         Log.e("HANEESH_TEST", "Notification Service Destroyed")
     }
+}
+
+private val documentTypeExtensions = mapOf(
+    "PDF" to "pdf",
+    "DOC" to "doc",
+    "DOCX" to "docx",
+    "PPT" to "ppt",
+    "PPTX" to "pptx",
+    "XLS" to "xls",
+    "XLSX" to "xlsx",
+    "TXT" to "txt",
+    "RTF" to "rtf",
+    "ODT" to "odt",
+    "ODS" to "ods",
+    "ODP" to "odp",
+    "CSV" to "csv",
+    "ZIP" to "zip"
+)
+
+private val supportedDocumentExtension = Regex(
+    """\.(?:pdf|docx?|pptx?|xlsx?|txt|rtf|odt|ods|odp|csv|zip)$""",
+    RegexOption.IGNORE_CASE
+)
+
+private val anyFilenameExtension = Regex("""\.[^.]+$""")
+
+private val sentDocumentPattern = Regex(
+    """^Sent\s+(?:a|an)\s+([A-Za-z0-9]+)\s*:\s*(.+)$""",
+    RegexOption.IGNORE_CASE
+)
+
+private val notificationSentencePrefix = Regex(
+    """^(?:sent|shared|received|attached|here(?:'s|\s+is)|this\s+is)\b""",
+    RegexOption.IGNORE_CASE
+)
+
+/** Extracts a filename from a recognized WhatsApp document notification format. */
+internal fun extractDocumentFileName(messageText: String): String? {
+    val hasDocumentIcon = messageText.trimStart().startsWith("📄")
+    val cleanedText = messageText
+        .replace(Regex("""\s+\(\d+\s+pages?\)\s*$""", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("[\\u061C\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069]"), "")
+        .trim()
+        .removePrefix("📄")
+        .trim()
+
+    val sentDocument = sentDocumentPattern.matchEntire(cleanedText)
+    val documentTypeExtension = sentDocument
+        ?.groupValues
+        ?.get(1)
+        ?.uppercase()
+        ?.let(documentTypeExtensions::get)
+    val fileName = sentDocument?.groupValues?.get(2)?.trim() ?: cleanedText
+
+    if (fileName.isBlank() || fileName.contains(':')) return null
+    if (sentDocument == null && notificationSentencePrefix.containsMatchIn(fileName)) return null
+    if (sentDocument == null && !hasDocumentIcon && fileName.any(Char::isWhitespace)) {
+        return null
+    }
+    if (supportedDocumentExtension.containsMatchIn(fileName)) return fileName
+    if (anyFilenameExtension.containsMatchIn(fileName)) return null
+
+    return documentTypeExtension?.let { "$fileName.$it" }
 }

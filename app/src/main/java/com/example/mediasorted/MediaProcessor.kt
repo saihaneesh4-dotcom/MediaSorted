@@ -3,6 +3,7 @@ package com.example.mediasorted
 import android.content.Context
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
+import kotlinx.coroutines.CancellationException
 
 object MediaProcessor {
 
@@ -64,6 +65,8 @@ object MediaProcessor {
                 throw Exception("FileManager reported copy failure")
             }
 
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
 
             Log.e(

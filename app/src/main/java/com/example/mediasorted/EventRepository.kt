@@ -21,6 +21,10 @@ class EventRepository(
         return mediaEventDao.getPendingEvents()
     }
 
+    suspend fun getPendingDocumentEvents(): List<MediaEventEntity> {
+        return mediaEventDao.getPendingDocumentEvents()
+    }
+
     // Find pending WhatsApp documents by filename.
     suspend fun getPendingDocumentEventsByFileName(
         fileName: String

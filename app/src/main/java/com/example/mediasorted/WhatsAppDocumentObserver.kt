@@ -3,10 +3,14 @@ package com.example.mediasorted
 import android.content.Context
 import android.os.Environment
 import android.os.FileObserver
+import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import java.io.File
 
 class WhatsAppDocumentObserver(
@@ -23,10 +27,20 @@ class WhatsAppDocumentObserver(
 
     companion object {
         private const val TAG = "HANEESH_TEST"
+        private const val FILE_STABILITY_DELAY_MS = 500L
+        private const val RECONCILIATION_TIMEOUT_MS = 10_000L
+        private const val RECONCILIATION_INTERVAL_MS = 500L
+        private const val STARTUP_THROTTLE_MS = 100L
     }
 
-    // Prevent simultaneous processing of the same filename.
+    private val documentsDirectory = File(
+        Environment.getExternalStorageDirectory(),
+        "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Documents"
+    )
+
+    // Prevent simultaneous processing and coalesce duplicate triggers per filename.
     private val processingPaths = mutableSetOf<String>()
+    private val rerunPaths = mutableSetOf<String>()
     private val processingLock = Any()
 
     init {
@@ -42,154 +56,242 @@ class WhatsAppDocumentObserver(
 
         if (!isCloseWrite && !isCloseNoWrite) return
 
-        // Ignore duplicate callbacks while this file is being processed.
-        val added = synchronized(processingLock) {
-            processingPaths.add(path)
-        }
+        Log.e(TAG, "DOCUMENT CLOSE EVENT -> $path")
+        requestReconciliation(path, waitForEvent = true)
+    }
 
-        if (!added) {
-            Log.d(TAG, "DUPLICATE EVENT IGNORED -> $path")
+    /** Request reconciliation after an event insert or another file-system trigger. */
+    fun requestReconciliation(
+        fileName: String,
+        waitForEvent: Boolean = false,
+        waitForSourceFile: Boolean = false
+    ) {
+        if (fileName.isBlank()) {
+            Log.e(TAG, "REJECTED INVALID SOURCE FILENAME -> $fileName")
             return
         }
 
-        Log.e(TAG, "DOCUMENT CLOSE EVENT -> $path")
-
-        val sourceFile = File(
-            Environment.getExternalStorageDirectory(),
-            "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Documents/$path"
-        )
-
         observerScope.launch {
+            reconcileFile(fileName, waitForEvent, waitForSourceFile)
+        }
+    }
 
-            var claimedEventId: Int? = null
-
+    /** Reconcile persisted pending document events with files present after service startup. */
+    fun reconcilePendingFilesOnStartup() {
+        observerScope.launch {
             try {
+                val pendingEvents = eventRepository.getPendingDocumentEvents()
+                val fileNames = pendingEvents
+                    .mapNotNull { it.fileName?.takeIf(String::isNotBlank) }
+                    .distinct()
 
-                delay(500)
-
-                if (!sourceFile.exists() || !sourceFile.isFile) {
-                    Log.e(TAG, "FILE NOT FOUND -> $path")
-                    return@launch
+                for (fileName in fileNames) {
+                    reconcileFile(fileName, waitForEvent = false, waitForSourceFile = false)
+                    delay(STARTUP_THROTTLE_MS)
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "STARTUP DOCUMENT RECONCILIATION FAILED", e)
+            }
+        }
+    }
 
-                // Check whether the file size is stable.
-                val firstSize = sourceFile.length()
+    private suspend fun reconcileFile(
+        fileName: String,
+        waitForEvent: Boolean,
+        waitForSourceFile: Boolean
+    ) {
+        val sourceFile = validatedSourceFile(fileName) ?: return
 
-                delay(500)
+        if (!reservePath(fileName)) {
+            Log.d(TAG, "RECONCILIATION ALREADY RUNNING; QUEUED AGAIN -> $fileName")
+            return
+        }
 
-                val secondSize = sourceFile.length()
+        reconcileReservedFile(fileName, sourceFile, waitForEvent, waitForSourceFile)
+    }
 
-                if (firstSize == 0L || firstSize != secondSize) {
-                    Log.e(TAG, "FILE NOT READY -> $path")
-                    return@launch
-                }
+    private fun validatedSourceFile(fileName: String): File? {
+        if (fileName.isBlank() || fileName == "." || fileName == ".." ||
+            fileName.contains('/') || fileName.contains('\\')
+        ) {
+            Log.e(TAG, "REJECTED INVALID SOURCE FILENAME -> $fileName")
+            return null
+        }
 
-                Log.e(TAG, "FILE READY -> $path")
-                Log.e(TAG, "FILE SIZE -> $secondSize")
+        return try {
+            val canonicalDirectory = documentsDirectory.canonicalFile
+            val canonicalSourceFile = File(documentsDirectory, fileName).canonicalFile
+            if (canonicalSourceFile.parentFile != canonicalDirectory) {
+                Log.e(TAG, "REJECTED SOURCE PATH OUTSIDE WHATSAPP DOCUMENTS -> $fileName")
+                null
+            } else {
+                canonicalSourceFile
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "REJECTED UNRESOLVABLE SOURCE FILENAME -> $fileName", e)
+            null
+        }
+    }
 
-                // Find the corresponding pending Room event.
-                val matchingEvents =
-                    eventRepository.getPendingDocumentEventsByFileName(path)
+    private fun reservePath(fileName: String): Boolean = synchronized(processingLock) {
+        if (processingPaths.add(fileName)) {
+            true
+        } else {
+            rerunPaths.add(fileName)
+            false
+        }
+    }
 
-                if (matchingEvents.isEmpty()) {
-                    Log.e(
-                        TAG,
-                        "NO EXACT ROOM MATCH FOR FILE -> $path"
-                    )
-                    return@launch
-                }
-
-                if (matchingEvents.size > 1) {
-                    Log.e(
-                        TAG,
-                        "AMBIGUOUS MATCH -> ${matchingEvents.size} EVENTS"
-                    )
-                    return@launch
-                }
-
-                val matchedEvent = matchingEvents.first()
-
-                Log.e(TAG, "MATCH FOUND -> EVENT ${matchedEvent.id}")
-                Log.e(TAG, "GROUP -> ${matchedEvent.groupName}")
-                Log.e(TAG, "FILENAME -> ${matchedEvent.fileName}")
-
-                // Atomically claim the event.
-                val claimed = eventRepository.claimEvent(matchedEvent.id)
-
-                if (claimed != 1) {
-                    Log.e(
-                        TAG,
-                        "EVENT ALREADY CLAIMED OR PROCESSED -> ${matchedEvent.id}"
-                    )
-                    return@launch
-                }
-
-                claimedEventId = matchedEvent.id
-
-                Log.e(TAG, "EVENT CLAIMED -> ${matchedEvent.id}")
-
-                // Perform the actual SAF copy.
-                val success = MediaProcessor.processEvent(
-                    matchedEvent,
-                    context
+    private suspend fun reconcileReservedFile(
+        fileName: String,
+        sourceFile: File,
+        waitForEvent: Boolean,
+        waitForSourceFile: Boolean
+    ) {
+        var ownsPath = true
+        try {
+            var runCount = 0
+            while (true) {
+                runCount++
+                reconcileFileOnce(
+                    fileName,
+                    sourceFile,
+                    waitForEvent = waitForEvent || runCount > 1,
+                    waitForSourceFile = waitForSourceFile || runCount > 1
                 )
-
-                if (success) {
-
-                    val completed =
-                        eventRepository.completeEvent(matchedEvent.id)
-
-                    if (completed == 1) {
-                        Log.e(
-                            TAG,
-                            "EVENT COMPLETED SUCCESSFULLY -> ${matchedEvent.id}"
-                        )
+                val runAgain = synchronized(processingLock) {
+                    if (rerunPaths.remove(fileName) && runCount < 2) {
+                        true
                     } else {
-                        Log.e(
-                            TAG,
-                            "COPY SUCCEEDED BUT STATUS UPDATE FAILED -> ${matchedEvent.id}"
-                        )
+                        processingPaths.remove(fileName)
+                        ownsPath = false
+                        false
+                    }
+                }
+                if (!runAgain) break
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "DOCUMENT RECONCILIATION FAILED -> $fileName", e)
+        } finally {
+            if (ownsPath) {
+                synchronized(processingLock) {
+                    processingPaths.remove(fileName)
+                    rerunPaths.remove(fileName)
+                }
+            }
+        }
+    }
+
+    private suspend fun reconcileFileOnce(
+        fileName: String,
+        sourceFile: File,
+        waitForEvent: Boolean,
+        waitForSourceFile: Boolean
+    ) {
+        val deadline = SystemClock.elapsedRealtime() + RECONCILIATION_TIMEOUT_MS
+        var previousNonZeroSize: Long? = null
+        while (true) {
+            val fileExists = sourceFile.exists() && sourceFile.isFile
+            if (!fileExists && !waitForSourceFile) {
+                Log.d(TAG, "SOURCE FILE NOT AVAILABLE -> $fileName")
+                return
+            }
+
+            val fileSize = if (fileExists) sourceFile.length() else 0L
+            val fileIsStable = fileSize > 0L && previousNonZeroSize == fileSize
+            previousNonZeroSize = fileSize.takeIf { it > 0L }
+
+            val matchingEvents = eventRepository
+                .getPendingDocumentEventsByFileName(fileName)
+
+            when (matchingEvents.size) {
+                0 -> {
+                    val remaining = deadline - SystemClock.elapsedRealtime()
+                    val shouldWaitForEvent = waitForEvent
+                    val shouldWaitForFile = !fileExists && waitForSourceFile
+                    val shouldWaitForStability = fileExists && !fileIsStable
+                    if (remaining <= 0L ||
+                        !(shouldWaitForEvent || shouldWaitForFile || shouldWaitForStability)
+                    ) {
+                        if (remaining <= 0L) {
+                            Log.e(TAG, "RECONCILIATION TIMED OUT -> $fileName")
+                        } else {
+                            Log.e(TAG, "NO PENDING ROOM MATCH -> $fileName")
+                        }
+                        return
+                    }
+                    delay(minOf(RECONCILIATION_INTERVAL_MS, remaining))
+                }
+                1 -> {
+                    when {
+                        fileIsStable -> {
+                            Log.e(TAG, "FILE READY -> $fileName SIZE=$fileSize")
+                            processPendingEvent(matchingEvents.single())
+                            return
+                        }
+                        !fileExists && !waitForSourceFile -> {
+                            Log.d(TAG, "SOURCE FILE NOT AVAILABLE -> $fileName")
+                            return
+                        }
                     }
 
-                    claimedEventId = null
+                    val remaining = deadline - SystemClock.elapsedRealtime()
+                    if (remaining <= 0L) {
+                        Log.e(TAG, "FILE DID NOT BECOME AVAILABLE AND STABLE -> $fileName")
+                        return
+                    }
+                    delay(minOf(FILE_STABILITY_DELAY_MS, remaining))
+                }
+                else -> {
+                    Log.e(
+                        TAG,
+                        "AMBIGUOUS MATCH -> ${matchingEvents.size} EVENTS FOR $fileName"
+                    )
+                    return
+                }
+            }
+        }
+    }
 
+    private suspend fun processPendingEvent(matchedEvent: MediaEventEntity) {
+        Log.e(TAG, "MATCH FOUND -> EVENT ${matchedEvent.id}")
+        Log.e(TAG, "GROUP -> ${matchedEvent.groupName}")
+        Log.e(TAG, "FILENAME -> ${matchedEvent.fileName}")
+
+        // Keep the claim and its terminal status transition together across service shutdown.
+        withContext(NonCancellable) {
+            try {
+                // The conditional SQL update remains the final guard against duplicate claims.
+                val claimed = eventRepository.claimEvent(matchedEvent.id)
+                if (claimed != 1) {
+                    Log.e(TAG, "EVENT ALREADY CLAIMED OR PROCESSED -> ${matchedEvent.id}")
+                    return@withContext
+                }
+
+                val success = MediaProcessor.processEvent(matchedEvent, context)
+                if (success) {
+                    val completed = eventRepository.completeEvent(matchedEvent.id)
+                    if (completed == 1) {
+                        Log.e(TAG, "EVENT COMPLETED SUCCESSFULLY -> ${matchedEvent.id}")
+                    } else {
+                        Log.e(TAG, "COPY SUCCEEDED BUT STATUS UPDATE FAILED -> ${matchedEvent.id}")
+                    }
                 } else {
-
-                    eventRepository.failEvent(
+                    val reset = eventRepository.failEvent(
                         matchedEvent.id,
                         "MediaProcessor failed to copy document"
                     )
-
-                    Log.e(
-                        TAG,
-                        "EVENT RETURNED TO PENDING -> ${matchedEvent.id}"
-                    )
-
-                    claimedEventId = null
+                    Log.e(TAG, "EVENT RETURNED TO PENDING -> ${matchedEvent.id}; UPDATED=$reset")
                 }
-
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-
-                Log.e(TAG, "DOCUMENT PROCESSING ERROR", e)
-
-                // If an exception occurred after claiming the event,
-                // return it to PENDING so it can be retried.
-                claimedEventId?.let { eventId ->
-                    try {
-                        eventRepository.failEvent(
-                            eventId,
-                            e.message ?: "Unknown processing error"
-                        )
-                    } catch (updateError: Exception) {
-                        Log.e(TAG, "FAILED TO RESET EVENT STATUS", updateError)
-                    }
-                }
-
-            } finally {
-
-                synchronized(processingLock) {
-                    processingPaths.remove(path)
-                }
+                // Copy outcome may be unknown; keep PROCESSING rather than risk a duplicate copy.
+                Log.e(TAG, "CLAIMED EVENT OUTCOME UNKNOWN -> ${matchedEvent.id}", e)
             }
         }
     }
