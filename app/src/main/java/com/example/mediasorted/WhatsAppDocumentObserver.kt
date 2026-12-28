@@ -8,6 +8,7 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
@@ -25,12 +26,19 @@ class WhatsAppDocumentObserver(
     CLOSE_WRITE or CLOSE_NOWRITE
 ) {
 
+    private enum class ReconciliationOutcome {
+        PROCESSED_SUCCESSFULLY,
+        NOT_PROCESSED
+    }
+
     companion object {
         private const val TAG = "HANEESH_TEST"
         private const val FILE_STABILITY_DELAY_MS = 500L
         private const val RECONCILIATION_TIMEOUT_MS = 10_000L
         private const val RECONCILIATION_INTERVAL_MS = 500L
         private const val STARTUP_THROTTLE_MS = 100L
+        private const val MAX_RECONCILIATION_PASSES = 2
+        private const val MAX_QUEUED_RECHECKS = 2
     }
 
     private val documentsDirectory = File(
@@ -155,20 +163,107 @@ class WhatsAppDocumentObserver(
             var runCount = 0
             while (true) {
                 runCount++
-                reconcileFileOnce(
+                val outcome = reconcileFileOnce(
                     fileName,
                     sourceFile,
                     waitForEvent = waitForEvent || runCount > 1,
                     waitForSourceFile = waitForSourceFile || runCount > 1
                 )
-                val runAgain = synchronized(processingLock) {
-                    if (rerunPaths.remove(fileName) && runCount < 2) {
-                        true
-                    } else {
-                        processingPaths.remove(fileName)
-                        ownsPath = false
-                        false
+
+                val runAgain = if (outcome == ReconciliationOutcome.PROCESSED_SUCCESSFULLY) {
+                    // A queued trigger may be a duplicate close event for the event just
+                    // completed. Recheck Room before deciding whether another pass is useful.
+                    var shouldRunAgain = false
+                    var shouldHandOff = false
+                    var queuedRechecks = 0
+                    while (true) {
+                        val hasPendingEvent = eventRepository
+                            .getPendingDocumentEventsByFileName(fileName)
+                            .isNotEmpty()
+
+                        val decision = synchronized(processingLock) {
+                            when {
+                                hasPendingEvent && runCount < MAX_RECONCILIATION_PASSES -> {
+                                    rerunPaths.remove(fileName)
+                                    1 // A real pending event needs the bounded follow-up pass.
+                                }
+                                hasPendingEvent -> {
+                                    rerunPaths.remove(fileName)
+                                    processingPaths.remove(fileName)
+                                    ownsPath = false
+                                    3 // Hand off pending work after releasing this reservation.
+                                }
+                                rerunPaths.contains(fileName) &&
+                                    queuedRechecks < MAX_QUEUED_RECHECKS -> {
+                                    rerunPaths.remove(fileName)
+                                    2 // Recheck a trigger that raced the query.
+                                }
+                                rerunPaths.contains(fileName) -> {
+                                    rerunPaths.remove(fileName)
+                                    processingPaths.remove(fileName)
+                                    ownsPath = false
+                                    3 // Transfer repeated racing triggers to a delayed invocation.
+                                }
+                                else -> {
+                                    processingPaths.remove(fileName)
+                                    ownsPath = false
+                                    0 // No pending event or queued request remains.
+                                }
+                            }
+                        }
+
+                        when (decision) {
+                            1 -> {
+                                shouldRunAgain = true
+                                break
+                            }
+                            2 -> {
+                                queuedRechecks++
+                                continue
+                            }
+                            3 -> {
+                                shouldHandOff = true
+                                break
+                            }
+                            else -> break
+                        }
                     }
+                    if (shouldHandOff) {
+                        scheduleDeferredReconciliation(
+                            fileName,
+                            waitForEvent,
+                            waitForSourceFile
+                        )
+                    }
+                    shouldRunAgain
+                } else {
+                    val decision = synchronized(processingLock) {
+                        when {
+                            rerunPaths.contains(fileName) &&
+                                runCount < MAX_RECONCILIATION_PASSES -> {
+                                rerunPaths.remove(fileName)
+                                1 // Run the existing bounded follow-up pass.
+                            }
+                            rerunPaths.remove(fileName) -> {
+                                processingPaths.remove(fileName)
+                                ownsPath = false
+                                2 // Hand off the queued request after releasing the reservation.
+                            }
+                            else -> {
+                                processingPaths.remove(fileName)
+                                ownsPath = false
+                                0 // No queued request remains.
+                            }
+                        }
+                    }
+                    if (decision == 2) {
+                        scheduleDeferredReconciliation(
+                            fileName,
+                            waitForEvent,
+                            waitForSourceFile
+                        )
+                    }
+                    decision == 1
                 }
                 if (!runAgain) break
             }
@@ -186,19 +281,32 @@ class WhatsAppDocumentObserver(
         }
     }
 
+    private fun scheduleDeferredReconciliation(
+        fileName: String,
+        waitForEvent: Boolean,
+        waitForSourceFile: Boolean
+    ) {
+        if (!observerScope.isActive) return
+
+        observerScope.launch {
+            delay(RECONCILIATION_INTERVAL_MS)
+            reconcileFile(fileName, waitForEvent, waitForSourceFile)
+        }
+    }
+
     private suspend fun reconcileFileOnce(
         fileName: String,
         sourceFile: File,
         waitForEvent: Boolean,
         waitForSourceFile: Boolean
-    ) {
+    ): ReconciliationOutcome {
         val deadline = SystemClock.elapsedRealtime() + RECONCILIATION_TIMEOUT_MS
         var previousNonZeroSize: Long? = null
         while (true) {
             val fileExists = sourceFile.exists() && sourceFile.isFile
             if (!fileExists && !waitForSourceFile) {
                 Log.d(TAG, "SOURCE FILE NOT AVAILABLE -> $fileName")
-                return
+                return ReconciliationOutcome.NOT_PROCESSED
             }
 
             val fileSize = if (fileExists) sourceFile.length() else 0L
@@ -222,7 +330,7 @@ class WhatsAppDocumentObserver(
                         } else {
                             Log.e(TAG, "NO PENDING ROOM MATCH -> $fileName")
                         }
-                        return
+                        return ReconciliationOutcome.NOT_PROCESSED
                     }
                     delay(minOf(RECONCILIATION_INTERVAL_MS, remaining))
                 }
@@ -230,19 +338,22 @@ class WhatsAppDocumentObserver(
                     when {
                         fileIsStable -> {
                             Log.e(TAG, "FILE READY -> $fileName SIZE=$fileSize")
-                            processPendingEvent(matchingEvents.single())
-                            return
+                            return if (processPendingEvent(matchingEvents.single())) {
+                                ReconciliationOutcome.PROCESSED_SUCCESSFULLY
+                            } else {
+                                ReconciliationOutcome.NOT_PROCESSED
+                            }
                         }
                         !fileExists && !waitForSourceFile -> {
                             Log.d(TAG, "SOURCE FILE NOT AVAILABLE -> $fileName")
-                            return
+                            return ReconciliationOutcome.NOT_PROCESSED
                         }
                     }
 
                     val remaining = deadline - SystemClock.elapsedRealtime()
                     if (remaining <= 0L) {
                         Log.e(TAG, "FILE DID NOT BECOME AVAILABLE AND STABLE -> $fileName")
-                        return
+                        return ReconciliationOutcome.NOT_PROCESSED
                     }
                     delay(minOf(FILE_STABILITY_DELAY_MS, remaining))
                 }
@@ -251,25 +362,25 @@ class WhatsAppDocumentObserver(
                         TAG,
                         "AMBIGUOUS MATCH -> ${matchingEvents.size} EVENTS FOR $fileName"
                     )
-                    return
+                    return ReconciliationOutcome.NOT_PROCESSED
                 }
             }
         }
     }
 
-    private suspend fun processPendingEvent(matchedEvent: MediaEventEntity) {
+    private suspend fun processPendingEvent(matchedEvent: MediaEventEntity): Boolean {
         Log.e(TAG, "MATCH FOUND -> EVENT ${matchedEvent.id}")
         Log.e(TAG, "GROUP -> ${matchedEvent.groupName}")
         Log.e(TAG, "FILENAME -> ${matchedEvent.fileName}")
 
         // Keep the claim and its terminal status transition together across service shutdown.
-        withContext(NonCancellable) {
+        return withContext(NonCancellable) {
             try {
                 // The conditional SQL update remains the final guard against duplicate claims.
                 val claimed = eventRepository.claimEvent(matchedEvent.id)
                 if (claimed != 1) {
                     Log.e(TAG, "EVENT ALREADY CLAIMED OR PROCESSED -> ${matchedEvent.id}")
-                    return@withContext
+                    return@withContext false
                 }
 
                 val success = MediaProcessor.processEvent(matchedEvent, context)
@@ -277,8 +388,10 @@ class WhatsAppDocumentObserver(
                     val completed = eventRepository.completeEvent(matchedEvent.id)
                     if (completed == 1) {
                         Log.e(TAG, "EVENT COMPLETED SUCCESSFULLY -> ${matchedEvent.id}")
+                        true
                     } else {
                         Log.e(TAG, "COPY SUCCEEDED BUT STATUS UPDATE FAILED -> ${matchedEvent.id}")
+                        false
                     }
                 } else {
                     val reset = eventRepository.failEvent(
@@ -286,12 +399,14 @@ class WhatsAppDocumentObserver(
                         "MediaProcessor failed to copy document"
                     )
                     Log.e(TAG, "EVENT RETURNED TO PENDING -> ${matchedEvent.id}; UPDATED=$reset")
+                    false
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 // Copy outcome may be unknown; keep PROCESSING rather than risk a duplicate copy.
                 Log.e(TAG, "CLAIMED EVENT OUTCOME UNKNOWN -> ${matchedEvent.id}", e)
+                false
             }
         }
     }
