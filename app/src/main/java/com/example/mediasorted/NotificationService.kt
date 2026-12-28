@@ -149,12 +149,26 @@ class NotificationService : NotificationListenerService() {
         )
 
 
-        val groupName =
-            extras.getCharSequence(Notification.EXTRA_TITLE)
-                ?.toString()
-                ?.trim()
-                ?.takeIf { it.isNotEmpty() }
-                ?: "UNKNOWN"
+        val isGroupConversation = extras.getBoolean(
+            Notification.EXTRA_IS_GROUP_CONVERSATION,
+            false
+        )
+        val conversationTitle = extras
+            .getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)
+            ?.toString()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        val notificationTitle = extras
+            .getCharSequence(Notification.EXTRA_TITLE)
+            ?.toString()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+
+        val groupName = if (isGroupConversation) {
+            conversationTitle ?: notificationTitle ?: "UNKNOWN"
+        } else {
+            notificationTitle ?: conversationTitle ?: "UNKNOWN"
+        }
 
         // Extract individual messages from MessagingStyle.
         val messages = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
