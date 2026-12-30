@@ -42,11 +42,6 @@ class EventRepository(
         return mediaEventDao.eventExists(eventKey)
     }
 
-    // Update an event
-    suspend fun updateEvent(event: MediaEventEntity) {
-        mediaEventDao.updateEvent(event)
-    }
-
     // Delete an event
     suspend fun deleteEvent(event: MediaEventEntity) {
         mediaEventDao.deleteEvent(event)
@@ -57,15 +52,69 @@ class EventRepository(
         mediaEventDao.deleteCompletedEvents()
     }
 
+    /**
+     * Temporary legacy compatibility API for WhatsAppDocumentObserver.
+     * Scheduled for removal in Stage 2B/2C after observer integration.
+     */
+    @Deprecated("Temporary legacy API; use claimAndPrepareOperation after observer integration")
     suspend fun claimEvent(eventId: Int): Int {
         return mediaEventDao.claimEvent(eventId)
     }
 
+    /** Temporary legacy compatibility API; scheduled for removal in Stage 2B/2C. */
+    @Deprecated("Temporary legacy API; use completeOperation after observer integration")
     suspend fun completeEvent(eventId: Int): Int {
         return mediaEventDao.completeEvent(eventId)
     }
 
+    /** Temporary legacy compatibility API; scheduled for removal in Stage 2B/2C. */
+    @Deprecated("Temporary legacy API; use retryOperation after observer integration")
     suspend fun failEvent(eventId: Int, error: String): Int {
         return mediaEventDao.failEvent(eventId, error)
+    }
+
+    suspend fun claimAndPrepareOperation(
+        eventId: Int,
+        input: PreparedCopyOperationInput,
+        processingStartedAt: Long = System.currentTimeMillis()
+    ): ClaimOperationResult {
+        return mediaEventDao.claimAndPrepareOperation(
+            eventId,
+            input,
+            processingStartedAt
+        )
+    }
+
+    suspend fun completeOperation(
+        eventId: Int,
+        operationId: String,
+        updatedAt: Long = System.currentTimeMillis()
+    ): LifecycleTransitionResult {
+        return mediaEventDao.completeOperation(eventId, operationId, updatedAt)
+    }
+
+    suspend fun retryOperation(
+        eventId: Int,
+        operationId: String,
+        error: String,
+        retrySafety: RetrySafety,
+        updatedAt: Long = System.currentTimeMillis()
+    ): LifecycleTransitionResult {
+        return mediaEventDao.retryOperation(
+            eventId,
+            operationId,
+            error,
+            retrySafety,
+            updatedAt
+        )
+    }
+
+    suspend fun blockOperation(
+        eventId: Int,
+        operationId: String,
+        error: String,
+        updatedAt: Long = System.currentTimeMillis()
+    ): LifecycleTransitionResult {
+        return mediaEventDao.blockOperation(eventId, operationId, error, updatedAt)
     }
 }

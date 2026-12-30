@@ -106,12 +106,15 @@ class MediaCopyOperationMigrationTest {
                 updatedAt = 1_000L
             )
             val operationDao = database.mediaCopyOperationDao()
-            operationDao.insert(operation)
+            insertOperationFixture(sqlDb, operation)
             assertEquals(listOf(operation), operationDao.getByEventId(17))
 
             var uniqueConstraintThrown = false
             try {
-                operationDao.insert(operation.copy(operationId = "another-token"))
+                insertOperationFixture(
+                    sqlDb,
+                    operation.copy(operationId = "another-token")
+                )
             } catch (_: SQLiteConstraintException) {
                 uniqueConstraintThrown = true
             }
@@ -147,6 +150,35 @@ class MediaCopyOperationMigrationTest {
             assertTrue(cursor.moveToFirst())
             cursor.getInt(0)
         }
+    }
+
+    private fun insertOperationFixture(
+        database: androidx.sqlite.db.SupportSQLiteDatabase,
+        operation: MediaCopyOperationEntity
+    ) {
+        database.execSQL(
+            """
+            INSERT INTO media_copy_operations (
+                operationId, eventId, attemptNo, phase, sourceFileName, sourceSha256,
+                sourceSize, destinationFolderUri, temporaryRequestedName, finalName,
+                createdAt, updatedAt
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            arrayOf<Any?>(
+                operation.operationId,
+                operation.eventId,
+                operation.attemptNo,
+                operation.phase,
+                operation.sourceFileName,
+                operation.sourceSha256,
+                operation.sourceSize,
+                operation.destinationFolderUri,
+                operation.temporaryRequestedName,
+                operation.finalName,
+                operation.createdAt,
+                operation.updatedAt
+            )
+        )
     }
 
     private class Version4Database(
