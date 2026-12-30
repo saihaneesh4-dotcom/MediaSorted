@@ -10,9 +10,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 @Database(
     entities = [
         MediaEventEntity::class,
-        ChatEntity::class
+        ChatEntity::class,
+        MediaCopyOperationEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class MediaDatabase : RoomDatabase() {
@@ -20,6 +21,8 @@ abstract class MediaDatabase : RoomDatabase() {
     abstract fun mediaEventDao(): MediaEventDao
 
     abstract fun chatDao(): ChatDao
+
+    abstract fun mediaCopyOperationDao(): MediaCopyOperationDao
 
     companion object {
 
@@ -85,6 +88,51 @@ abstract class MediaDatabase : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE media_events ADD COLUMN processingStartedAt INTEGER"
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS media_copy_operations (
+                        operationId TEXT NOT NULL,
+                        eventId INTEGER NOT NULL,
+                        attemptNo INTEGER NOT NULL,
+                        phase TEXT NOT NULL,
+                        sourceFileName TEXT NOT NULL,
+                        sourceSha256 TEXT NOT NULL,
+                        sourceSize INTEGER NOT NULL,
+                        destinationFolderUri TEXT NOT NULL,
+                        temporaryRequestedName TEXT NOT NULL,
+                        temporaryActualName TEXT,
+                        temporaryUri TEXT,
+                        finalName TEXT NOT NULL,
+                        finalUri TEXT,
+                        createdAt INTEGER NOT NULL,
+                        updatedAt INTEGER NOT NULL,
+                        lastError TEXT,
+                        PRIMARY KEY(operationId),
+                        FOREIGN KEY(eventId) REFERENCES media_events(id)
+                            ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """
+                )
+                db.execSQL(
+                    """
+                    CREATE UNIQUE INDEX index_media_copy_operations_eventId_attemptNo
+                    ON media_copy_operations(eventId, attemptNo)
+                    """
+                )
+                db.execSQL(
+                    """
+                    CREATE INDEX index_media_copy_operations_eventId
+                    ON media_copy_operations(eventId)
+                    """
+                )
+            }
+        }
+
         fun getDatabase(context: Context): MediaDatabase {
 
             return INSTANCE ?: synchronized(this) {
@@ -97,7 +145,8 @@ abstract class MediaDatabase : RoomDatabase() {
                     .addMigrations(
                         MIGRATION_1_2,
                         MIGRATION_2_3,
-                        MIGRATION_3_4
+                        MIGRATION_3_4,
+                        MIGRATION_4_5
                     )
                     .build()
 

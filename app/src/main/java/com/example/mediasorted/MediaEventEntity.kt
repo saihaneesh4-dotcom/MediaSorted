@@ -36,5 +36,7 @@ data class MediaEventEntity(
 
     val retryCount: Int = 0,
 
-    val lastError: String? = null
+    val lastError: String? = null,
+
+    val processingStartedAt: Long? = null
 )
